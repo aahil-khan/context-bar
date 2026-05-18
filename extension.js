@@ -154,8 +154,17 @@ export default class ContextBarExtension extends Extension {
             this._addPtyxisPts(windowPts);
 
         const targetWayland = this._readProcEnvVar(rootPid, 'WAYLAND_DISPLAY');
-        const shells = this._collectShellGitCwds().filter(shell =>
+        let shells = this._collectShellGitCwds().filter(shell =>
             !targetWayland || shell.waylandDisplay === targetWayland);
+
+        if (wmClass === 'org.gnome.Ptyxis') {
+            const ptyxisPids = this._listPidsByCommPrefix('ptyxis');
+            const nestedShells = shells.filter(shell =>
+                this._isDescendantOfAny(shell.pid, ptyxisPids));
+            if (nestedShells.length > 0)
+                shells = nestedShells;
+        }
+
         if (shells.length === 0)
             return null;
 
@@ -239,14 +248,7 @@ export default class ContextBarExtension extends Extension {
     }
 
     _addPtyxisPts(ptsSet) {
-        for (const pid of this._listProcPids()) {
-            const bytes = this._readFileBytes(`/proc/${pid}/comm`);
-            if (!bytes)
-                continue;
-            const comm = new TextDecoder().decode(bytes).trim();
-            if (!comm.startsWith('ptyxis'))
-                continue;
-
+        for (const pid of this._listPidsByCommPrefix('ptyxis')) {
             const cmdline = this._readProcCmdline(pid);
             if (cmdline.includes('gapplication-service'))
                 continue;
@@ -254,6 +256,55 @@ export default class ContextBarExtension extends Extension {
             for (const p of this._collectPtsFromTree(pid))
                 ptsSet.add(p);
         }
+    }
+
+    _listPidsByCommPrefix(prefix) {
+        const pids = [];
+        for (const pid of this._listProcPids()) {
+            const bytes = this._readFileBytes(`/proc/${pid}/comm`);
+            if (!bytes)
+                continue;
+            const comm = new TextDecoder().decode(bytes).trim();
+            if (comm.startsWith(prefix))
+                pids.push(pid);
+        }
+        return pids;
+    }
+
+    _isDescendantOfAny(pid, ancestorPids) {
+        if (ancestorPids.length === 0)
+            return false;
+        const ancestors = new Set(ancestorPids);
+        const seen = new Set();
+        let current = pid;
+
+        while (current > 1 && !seen.has(current)) {
+            if (ancestors.has(current))
+                return true;
+            seen.add(current);
+            current = this._readProcPpid(current);
+            if (!current)
+                break;
+        }
+        return false;
+    }
+
+    _readProcPpid(pid) {
+        const bytes = this._readFileBytes(`/proc/${pid}/stat`);
+        if (!bytes)
+            return 0;
+
+        const text = new TextDecoder().decode(bytes);
+        const close = text.lastIndexOf(')');
+        if (close < 0 || close + 4 >= text.length)
+            return 0;
+
+        const rest = text.slice(close + 2).trim();
+        const fields = rest.split(/\s+/);
+        if (fields.length < 3)
+            return 0;
+        const ppid = parseInt(fields[1], 10);
+        return Number.isNaN(ppid) ? 0 : ppid;
     }
 
     _readProcCmdline(pid) {
